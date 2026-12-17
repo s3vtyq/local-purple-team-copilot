@@ -1,0 +1,18 @@
+2026-03-14T09:01:12Z web01.example.local authsvc INFO  session opened user=svc_demo src=192.0.2.10
+2026-03-14T09:02:48Z web01.example.local authsvc INFO  healthcheck ok user=svc_demo src=192.0.2.10
+2026-03-14T09:05:03Z web01.example.local authsvc INFO  session closed user=svc_demo src=192.0.2.10
+2026-03-14T09:11:17Z web01.example.local authsvc INFO  login ok user=alice_lab src=198.51.100.23
+2026-03-14T09:11:59Z web01.example.local authsvc WARN  login failed user=alice_lab src=198.51.100.99 reason=bad_password
+2026-03-14T09:12:04Z web01.example.local authsvc WARN  login failed user=alice_lab src=198.51.100.99 reason=bad_password
+2026-03-14T09:12:08Z web01.example.local authsvc WARN  login failed user=alice_lab src=198.51.100.99 reason=bad_password
+2026-03-14T09:12:11Z web01.example.local authsvc WARN  login failed user=alice_lab src=198.51.100.99 reason=bad_password
+2026-03-14T09:12:15Z web01.example.local authsvc NOTICE account locked user=alice_lab src=198.51.100.99
+2026-03-14T09:12:31Z web01.example.local webserver INFO  GET /portal/login 200 src=198.51.100.99
+2026-03-14T09:13:02Z web01.example.local webserver INFO  GET /portal/admin 403 src=198.51.100.99
+2026-03-14T09:15:44Z web01.example.local authsvc INFO  login ok user=alice_lab src=198.51.100.23
+2026-03-14T09:20:09Z web01.example.local webserver INFO  GET /api/v1/status 200 src=192.0.2.10
+2026-03-14T09:24:37Z web01.example.local authsvc INFO  session opened user=svc_demo src=192.0.2.15
+2026-03-14T09:30:00Z web01.example.local cron INFO  backup job started
+2026-03-14T09:31:22Z web01.example.local webserver INFO  POST /api/v1/upload 201 src=203.0.113.44
+2026-03-14T09:33:50Z web01.example.local authsvc INFO  session closed user=svc_demo src=192.0.2.15
+2026-03-14T09:40:11Z web01.example.local webserver INFO  GET /portal/login 200 src=203.0.113.44
