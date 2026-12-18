@@ -100,6 +100,19 @@ def unique_path(directory: Path, stem: str, ext: str) -> Path:
     return candidate
 
 
+def write_unique(directory: Path, stem: str, ext: str, text: str) -> Path:
+    counter = 0
+    while True:
+        name = f"{stem}{ext}" if counter == 0 else f"{stem}_{counter}{ext}"
+        candidate = directory / name
+        try:
+            with open(candidate, "x", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+            return candidate
+        except FileExistsError:
+            counter += 1
+
+
 def sanitize_tag(tag: str) -> str:
     safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in tag)[:40]
     return safe or "local"
@@ -195,9 +208,9 @@ def call_local(
         final_text += "\n"
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = unique_path(out_dir, f"{sanitize_tag(tag)}_{int(time.time() * 1000)}", ".md")
-    with open(out_path, "x", encoding="utf-8", newline="\n") as handle:
-        handle.write(final_text)
+    out_path = write_unique(
+        out_dir, f"{sanitize_tag(tag)}_{int(time.time() * 1000)}", ".md", final_text
+    )
 
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     toks = usage.get("completion_tokens")
@@ -365,7 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-chars",
         type=int,
         default=28000,
-        help="Truncation guardrail in characters (default: 28000).",
+        help="Truncation limit in characters (default: 28000; 0 or less disables truncation).",
     )
     parser.add_argument(
         "--tail",
@@ -383,7 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--stdout",
         action="store_true",
-        help="Also print the model output to stdout. WARNING: this exposes local output to the caller/cloud context. Leave OFF for private work.",
+        help="Also print the model output to stdout. WARNING: this exposes local output to the caller/cloud context. Leave OFF for private work. Ignored with --watch (the watcher never prints model output).",
     )
     parser.add_argument("--watch", action="store_true", help="Watch the inbox folder and process dropped files automatically.")
     return parser

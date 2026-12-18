@@ -24,7 +24,9 @@ DEFAULT_URL = os.environ.get(
     "LOCAL_LLM_URL", "http://127.0.0.1:8080/v1/chat/completions"
 )
 DEFAULT_MODEL = os.environ.get("LOCAL_LLM_MODEL", "local-model")
-DEFAULT_OUT_DIR = os.environ.get("LOCAL_OUT_DIR", "local_outputs")
+DEFAULT_OUT_DIR = os.environ.get(
+    "LOCAL_OUT_DIR", str(Path.home() / "local_outputs")
+)
 SERVER_HINT = (
     "Make sure llama-server is running locally, e.g.: "
     "llama-server -m <path-to-your-model.gguf> "
@@ -61,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--out-dir",
         default=DEFAULT_OUT_DIR,
-        help="Directory to save responses in (default: LOCAL_OUT_DIR or local_outputs). Created if missing.",
+        help="Directory to save responses in (default: LOCAL_OUT_DIR or <user home>/local_outputs). Created if missing.",
     )
     parser.add_argument(
         "--think",
@@ -111,7 +113,7 @@ def read_prompt(args: argparse.Namespace) -> str:
         if not path.is_file():
             fail(f"prompt file not found: {path}", 2)
         try:
-            return path.read_text(encoding="utf-8")
+            return path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             fail(f"cannot read prompt file {path}: {exc}", 2)
     if args.prompt is None or args.prompt == "":
@@ -127,7 +129,9 @@ def as_text(value) -> str:
 
 def build_markdown(content: str, reasoning: str, think: bool) -> str:
     if think and reasoning.strip() and not content.strip():
-        text = "[Incomplete reasoning - increase --max-tokens]\n\n" + reasoning
+        text = (
+            "[Incomplete reasoning — rerun with higher --max-tokens]\n\n" + reasoning
+        )
     else:
         chunks = []
         if think and reasoning.strip():
@@ -230,7 +234,8 @@ def main(argv=None) -> int:
     if not choices or not isinstance(choices, list):
         fail(f"server response has no choices: {str(data)[:300]}", 1)
 
-    message = choices[0].get("message") or {}
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message") or {}
     if not isinstance(message, dict):
         message = {}
     content = as_text(message.get("content"))

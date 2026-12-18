@@ -25,6 +25,11 @@ if ([string]::IsNullOrWhiteSpace($ModelPath) -or -not (Test-Path -LiteralPath $M
     exit 1
 }
 
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+    Write-Error "python was not found on PATH. Install Python 3 and reopen PowerShell."
+    exit 1
+}
+
 $serverArgs = "-m `"$ModelPath`" --host 127.0.0.1 --port $Port -ngl 99 --parallel 1 -c $ContextSize -fa on -ctk q8_0 -ctv q8_0"
 if (-not [string]::IsNullOrWhiteSpace($Device)) {
     $serverArgs += " --device `"$Device`""
@@ -54,6 +59,12 @@ if (-not (Test-LocalServer)) {
 }
 
 Write-Host "Server ready. Starting inbox watcher..."
-$watcherArgs = @($WatcherScript, "--watch", "--notify")
+# Pass the chosen port through so -Port stays in sync with the watcher.
+$watcherArgs = @(
+    $WatcherScript,
+    "--watch",
+    "--notify",
+    "--url", "http://127.0.0.1:$Port/v1/chat/completions"
+)
 if ($OpenOutputs) { $watcherArgs += "--open" }
 python @watcherArgs

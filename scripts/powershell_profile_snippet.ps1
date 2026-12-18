@@ -1,15 +1,18 @@
 # local-qwen PowerShell profile snippet
 #
-# Paste everything below into your PowerShell profile ($PROFILE).
-# Open it with:  notepad $PROFILE   (create the file if it does not exist)
-# If profile loading is blocked by execution policy, run this once for your user:
-#   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
-#
-# Set LOCAL_AI_HOME to the path of this repository, or replace <REPO_DIR> below.
+# 1. Copy this whole file into your PowerShell profile:
+#      notepad $PROFILE        (create the file if it does not exist)
+# 2. Edit $LocalQwenRepo below so it points at the folder where you cloned this repo.
+#    (Or set the environment variable LOCAL_AI_HOME and leave the line as-is.)
+# 3. If profiles are blocked, run this once for your user account:
+#      Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 #
 # >>> local-qwen-automation >>>
+# EDIT THIS: full path to the folder where you cloned this repo.
+$LocalQwenRepo = "C:\path\to\your\local-purple-team-copilot"
+
 function qwen-start {
-    $aiHome = if ($env:LOCAL_AI_HOME) { $env:LOCAL_AI_HOME } else { "<REPO_DIR>" }
+    $aiHome = if ($env:LOCAL_AI_HOME) { $env:LOCAL_AI_HOME } else { $LocalQwenRepo }
     powershell -ExecutionPolicy Bypass -File (Join-Path $aiHome "scripts\start-all.ps1")
 }
 
@@ -31,7 +34,7 @@ function qwen {
         if ($null -ne $InputObject) { $buf.Add($InputObject) }
     }
     end {
-        $aiHome = if ($env:LOCAL_AI_HOME) { $env:LOCAL_AI_HOME } else { "<REPO_DIR>" }
+        $aiHome = if ($env:LOCAL_AI_HOME) { $env:LOCAL_AI_HOME } else { $LocalQwenRepo }
         $argList = @((Join-Path $aiHome "scripts\qwen_auto.py"))
         $argList += @("--mode", $Mode)
         if ($Think)  { $argList += "--think" }
