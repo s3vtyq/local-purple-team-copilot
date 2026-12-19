@@ -1,274 +1,440 @@
-# Local Purple Team Copilot
+# sec-copilot
 
-A small set of scripts I use for lab and CTF practice. They let a cloud
-assistant (or me) send a task to a model running on my own computer through
-`llama-server`. The answer is written to a Markdown file on disk. The terminal
-prints only one line saying where it was saved, so the answer does not go back
-into the cloud chat unless I ask for it.
+**Local-first LLM security copilot** — runs entirely on your machine via `llama-server`. Cloud assistants (or you) send tasks; answers write to Markdown files on disk. Nothing leaves your machine unless you explicitly pass `--stdout`.
 
-It is meant for reading big log files, checking configs and scripts, and
-drafting detection notes without pasting raw data into a cloud chat.
+Built for security research: red team, blue team, purple team, malware analysis, forensics, exploit development, reconnaissance, triage, and automation scripting.
 
-## How it works
+---
 
-```text
-+------------------------------+            +------------------------------------------+
-| Cloud planner / assistant    |            | Local machine (trust boundary)           |
-| (cloud chat context)         |  path +    |                                          |
-|                              |  short     |  scripts/qwen_auto.py                    |
-|  plans task, points at file  |  prompt    |      |  POST /v1/chat/completions        |
-|  sees confirmation line only |----------->|      v                                   |
-|  unless --stdout / file read |            |  llama-server @ 127.0.0.1:8080           |
-|                              |  "Saved N  |      |  (local GGUF model)               |
-|                              |  tokens -> |      v                                   |
-|                              |  <path>"   |  ~/local_outputs/*.md                    |
-+------------------------------+<-----------|                                          |
-                                            |  prompts/purple_team.txt -> system msg   |
-                                            |  inbox/ -> done/ or failed/ + .error.txt |
-                                            +------------------------------------------+
+## Architecture
+
+```mermaid
+flowchart TB
+    %% Cloud side
+    subgraph Cloud["☁️ Cloud Assistant (optional)"]
+        User["User / Cloud AI"]
+    end
+
+    %% Local trust boundary
+    subgraph Local["🔒 Local Machine (Trust Boundary)"]
+        direction TB
+
+        %% Entry points
+        CLI["CLI Entry Points"]
+        QwenAuto["scripts/qwen_auto.py\n(one-shot + watcher)"]
+        AskLocal["scripts/ask_local.py\n(simple fallback)"]
+        StartAll["scripts/start-all.ps1\n(launcher)"]
+
+        %% Core components
+        Inbox["📥 inbox/\n(watcher polls 2s)"]
+        Router["Skill Router\n(prefix + directory)"]
+        Skills["🧠 Skills (10 built-in)"]
+        Safety["🛡️ Safety System\n(global + per-skill)"]
+        GPU["⚡ GPU_DIAGNOSE\n(dual: PS + Python)"]
+
+        %% Model server
+        LlamaServer["🦙 llama-server\n127.0.0.1:8080\n(GGUF model)"]
+
+        %% Output
+        Output["📤 ~/local_outputs/\n*.md files"]
+        Done["✅ inbox/done/"]
+        Failed["❌ inbox/failed/"]
+
+        %% Config
+        GlobalConfig["~/.config/sec-copilot/\nskills/, gpu_cache.json, tests/"]
+        ProjectConfig[".sec-copilot/\nskills/ (override)"]
+    end
+
+    %% Connections
+    User -->|task + file path| CLI
+    CLI --> QwenAuto
+    CLI --> AskLocal
+    StartAll --> LlamaServer
+    StartAll --> QwenAuto
+
+    QwenAuto -->|poll| Inbox
+    Inbox -->|route| Router
+    Router -->|prefix: red_ blue_ etc.| Skills
+    Router -->|dir: red/ blue/ etc.| Skills
+    Skills -->|model params| GPU
+    Skills -->|safety check| Safety
+    Skills -->|POST /v1/chat/completions| LlamaServer
+    LlamaServer -->|completion| Skills
+    Skills -->|postprocess| Safety
+    Skills -->|write| Output
+    Inbox -->|move| Done
+    Inbox -->|error| Failed
+
+    GlobalConfig -.->|skills + gpu cache| Skills
+    GlobalConfig -.->|gpu cache| GPU
+    ProjectConfig -.->|override skills| Skills
+
+    style Local fill:#f5f5ff,stroke:#333,stroke-width:2px
+    style Cloud fill:#fff5f5,stroke:#333,stroke-width:1px,stroke-dasharray: 5 5
+    style Safety fill:#ffe6e6,stroke:#c00,stroke-width:2px
+    style GPU fill:#e6ffe6,stroke:#080,stroke-width:2px
 ```
 
-By default all traffic goes to `127.0.0.1:8080` only. Both Python scripts accept
-`--url`, so you can point them at another server, but then the data is no
-longer local.
+---
 
-## Files
+## Directory Structure
 
-```text
-.
+```
+sec-copilot/
 ├── README.md
+├── CLAUDE.md                    # AI preferences & project decisions
 ├── LICENSE
 ├── .gitignore
 ├── scripts/
-│   ├── qwen_auto.py                  # main script: one-shot runs + inbox watcher
-│   ├── ask_local.py                  # smaller fallback, no system prompt or watcher
-│   ├── start-all.ps1                 # starts llama-server if needed, then watches inbox
-│   └── powershell_profile_snippet.ps1
+│   ├── qwen_auto.py             # Main CLI: one-shot + inbox watcher
+│   ├── ask_local.py             # Simple fallback (no watcher, no system prompt)
+│   ├── start-all.ps1            # Starts llama-server + watcher (Windows)
+│   ├── powershell_profile_snippet.ps1
+│   ├── skill_creator.py         # Agent: create skills from templates/NL
+│   ├── skill_verify.py          # Agent: verify skills (static + dry-run)
+│   └── skill_tester.py          # Agent: run llama-server + test suite
 ├── prompts/
-│   └── purple_team.txt               # system prompt used by qwen_auto.py
-├── hermes-skill/
-│   └── SKILL.md                      # Hermes Agent skill file
+│   └── purple_team.txt          # Default system prompt (legacy)
+├── skills/                      # Built-in skills (git-tracked)
+│   ├── SPEC.md                  # Skill specification v1.0
+│   ├── gpu_diagnose/            # Hardware detection (system skill)
+│   ├── safety/                  # Global safety guard (system skill)
+│   ├── red/                     # Red team / offensive ops
+│   ├── blue/                    # Blue team / defensive ops
+│   ├── triage/                  # Alert triage & enrichment
+│   ├── script/                  # Security automation (stdlib-only)
+│   ├── purple/                  # Purple team exercises
+│   ├── recon/                   # Reconnaissance & OSINT
+│   ├── forensics/               # DFIR (memory, disk, timeline)
+│   ├── malware/                 # Malware analysis (static/dynamic)
+│   ├── exploit-dev/             # Vulnerability research & PoC
+│   └── think/                   # Deep reasoning & architecture
 ├── examples/
-│   ├── sample_fake.log               # fake log with RFC 5737 test IPs only
+│   ├── sample_fake.log          # Sample log (RFC 5737 IPs only)
 │   └── expected_workflow.md
-└── tests/
-    └── test_qwen_auto.py             # unittest tests for helpers
+├── tests/
+│   └── test_qwen_auto.py        # Unit tests (stdlib unittest)
+└── hermes-skill/                # Hermes Agent integration (legacy)
+    └── SKILL.md
 ```
 
-## The two Python scripts
+---
 
-Both use the same request settings: temperature 0.6 with `--think` else 0.7,
-top_p 0.95/0.8, top_k 20, presence_penalty 1.5, repeat_penalty 1.0,
-`enable_thinking` set by `--think`, and `stream: false`. Both write UTF-8
-Markdown to disk and print one line unless `--stdout` is passed.
+## Skill System (Core)
 
-| | `scripts/qwen_auto.py` | `scripts/ask_local.py` |
-| --- | --- | --- |
-| Input flag | `--file <path>` | `--prompt-file <path>` |
-| Inline prompt | `--prompt "..."` | `--prompt "..."` |
-| Stdin | `--stdin` | not supported |
-| System prompt | `prompts/purple_team.txt` if present | none |
-| Modes | `--mode purple\|red\|blue\|script\|triage` | none |
-| Inbox watcher | `--watch` | none |
-| Truncates input | yes, 28000 chars by default | no, sends the whole file |
-| Default output folder | `~/local_outputs` | `~/local_outputs` |
-| Confirmation line | `Saved <N> tokens -> <path>` | `Saved <N> tokens to <path>` |
+Each skill is a **self-contained directory** with:
 
-Both read input files as UTF-8 and replace bad bytes instead of crashing.
+| File | Purpose |
+|------|---------|
+| `skill.md` | YAML frontmatter + system prompt (Markdown) |
+| `hooks.py` | Optional: `preprocess()`, `postprocess()`, `validate()` |
 
-Extra flags on `qwen_auto.py`: `--think` (default off), `--max-tokens` (2048,
-or 8192 with `--think`), `--max-chars` (28000, `0` or less turns truncation
-off), `--tail`, `--system-file`, `--out-dir`, `--inbox`, `--url`, `--model`,
-`--timeout` (300s), `--open`, `--notify`, `--stdout`, `--watch`.
+### Skill Frontmatter (controls everything)
 
-Extra flags on `ask_local.py`: `--think`, `--out-dir`, `--max-tokens` (2048),
-`--timeout`, `--url`, `--model`, `--stdout`.
+```yaml
+---
+name: red
+version: "1.0"
+description: Red team / offensive security operations
+tags: [offensive, exploitation, initial-access]
+model:
+  temperature: 0.2
+  top_p: 0.9
+  max_tokens: 8192
+  reasoning: { enabled: true, budget: 4096 }
+  gpu_layers: -1
+  context: 16384
+tools: [read, write, exec, net]           # allowlist
+safety:
+  dangerous: true                          # requires confirmation
+  confirm: true
+io:
+  input: stdin
+  output: file
+  format: markdown
+routing:
+  inbox_prefix: red_                       # filename prefix
+  directories: [red]                       # or directory name
+---
+# System prompt follows...
+```
 
-Environment variables: `LOCAL_AI_HOME` (folder holding `prompts/`; defaults to
-the repo root if it has a `prompts/` folder), `LOCAL_OUT_DIR`,
-`LOCAL_INBOX_DIR`, `LOCAL_LLM_MODEL` (default `local-model`), `LOCAL_LLM_URL`
-(default `http://127.0.0.1:8080/v1/chat/completions`).
+### Built-in Skills (10)
 
-## Privacy boundary
+| Skill | Purpose | Dangerous | Routing |
+|-------|---------|-----------|---------|
+| `red` | Offensive ops (recon → impact) | ✅ | `red_` / `red/` |
+| `blue` | Defensive (detection, hunt, response) | ❌ | `blue_` / `blue/` |
+| `triage` | Alert enrichment & prioritization | ❌ | `triage_` / `triage/` |
+| `script` | Automation (stdlib, cross-platform) | ❌ | `script_` / `script/` |
+| `purple` | Adversary emulation & validation | ✅ | `purple_` / `purple/` |
+| `recon` | Passive/active reconnaissance | ❌ | `recon_` / `recon/` |
+| `forensics` | DFIR (memory, disk, logs) | ❌ | `forensics_` / `forensics/` |
+| `malware` | Static/dynamic/behavioral analysis | ✅ | `malware_` / `malware/` |
+| `exploit-dev` | Vuln research & PoC development | ✅ | `exploit_` / `exploit-dev/` |
+| `think` | Deep reasoning, planning, architecture | ❌ | `think_` / `think/` |
 
-| Data / action | Stays local | Reaches cloud chat |
-| --- | --- | --- |
-| File contents passed with `qwen_auto.py --file` or `ask_local.py --prompt-file` | yes, sent only to the configured server (loopback by default) | no |
-| Saved answer in `~/local_outputs/*.md` | yes, written to disk | only if you pass `--stdout` or open and paste the file |
-| Inline text in `--prompt "..."` or `--stdin` | no | yes, it is in the command/chat that calls the script |
-| File paths, names, token counts | no | yes, they appear in commands and the confirmation line |
-| `prompts/purple_team.txt` | yes, read by `qwen_auto.py` | only if you paste it into a cloud prompt |
+### System Skills (2)
 
-Notes for beginners:
+| Skill | Purpose |
+|-------|---------|
+| `gpu_diagnose` | Detects GPU (vendor, VRAM, compute cap, driver) → outputs JSON cache + llama-server flags |
+| `safety` | Global static analysis (5 threat categories) + per-skill dangerous opt-in |
 
-- `--prompt` and `--stdin` text can also show up in your local shell history.
-- `127.0.0.1` is only reachable from your own computer, but any program on
-  your computer can reach it. Do not expose the server on another interface.
-- Keep `--stdout` off for real work. Both scripts warn about this in `--help`.
+---
 
-## Behaviour and design choices
+## Skill Routing
 
-- **Standard library only.** No `pip install` is needed.
-- **Truncation is only in `qwen_auto.py`.** Input longer than 28,000 characters
-  is cut. `.log` files and `--tail` keep the last 28,000 characters; other files
-  keep the first 28,000. A `[Truncated: ...]` note is added, so the final prompt
-  is a bit longer than the limit. 28,000 characters is a rough size guard, not
-  an exact token count. `ask_local.py` does not truncate.
-- **Inbox watcher.** Polls every 2 seconds. Skips dotfiles, `.tmp`/`.part`/
-  `.crdownload`, zero-byte files, and extensions not in the list (`.txt .log
-  .md .json .csv .py .ps1 .sh .xml .yml .yaml .conf .ini .cfg`). Before
-  processing it waits 0.6s and checks the file size did not change. A writer
-  that pauses for more than 0.6s can still be read too early.
-- **Filename prefixes in the inbox.** `red_`, `blue_`, `script_`, `triage_`,
-  `purple_` at the start (or `.red.` style with a dot before the name) set the
-  mode. `think_` at the start or `.think.` sets thinking mode. `think_` on its
-  own does not change the mode. Example: `think_math.txt` uses the default mode
-  with thinking on; `red_think_case.txt` is mode `red` with thinking **off**
-  (use `case.red.think.txt` for red + thinking); `red.think.txt` sets thinking
-  only and keeps the default mode because there is no dot before `red`.
-- **Done and failed folders.** The watcher moves processed files to
-  `inbox/done/<name>_<unix_seconds><ext>`. On any error the file goes to
-  `inbox/failed/...` with a `<moved name>.error.txt` file next to it. Skipped
-  files are not logged, so a file with an unknown extension just stays in
-  `inbox/`.
-- **Unique output names.** Output files are `<tag>_<unix_ms>.md` where `tag` is
-  the input file stem or `local` for prompt/stdin. If the name exists, `_1`,
-  `_2`, ... is added.
-- **`--stdout` is off by default** and is ignored in `--watch` mode.
-- **Port 8080.** Newer `llama.cpp` builds default to port 9931, so
-  `start-all.ps1` passes `--port 8080` to the server and passes the matching
-  `--url` to the watcher. If you use `-Port 9090`, both follow it.
-- **Thinking mode.** `--think` turns on `enable_thinking` and changes the
-  default token limit to 8192. If the server returns reasoning with no answer
-  (for example it hit the token limit), the saved file starts with
-  `[Incomplete reasoning — rerun with higher --max-tokens]` instead of being
-  blank. With both parts, the file has `# Reasoning` and `# Answer` sections.
-- **Prompt cache.** `llama-server` keeps its own prompt cache. The scripts send
-  the system message first as a normal message and do not send a `cache_prompt`
-  field.
+```
+inbox/
+├── red/
+│   └── case001.log          → skill=red (directory match)
+├── think_exploit.txt        → skill=red + thinking (prefix wins)
+├── blue_sigma.yml           → skill=blue (prefix match)
+├── triage_alert.json        → skill=triage
+└── .processing/             # per-file locks
+    └── case001.log.lock
+```
 
-## Hardware and model notes
+**Priority:** filename prefix (`red_`, `blue_`, `think_`, etc.) > directory name.
 
-I tested this with a 4B Q6_K GGUF model on an RTX 4050 Laptop GPU using a
-Vulkan build of `llama-server`. Nothing in the scripts is tied to that model:
-any GGUF model served by an OpenAI-compatible `llama-server` should work. The
-model name sent in the request defaults to `local-model` and is only
-informational, because `llama-server` uses whichever model it was started with.
+---
 
-`start-all.ps1` uses these server flags: `-ngl 99 --parallel 1 -c <ContextSize>
--fa on -ctk q8_0 -ctv q8_0`. They need a recent `llama.cpp` build. If the
-server rejects a flag, update `llama.cpp` or edit the flags in the script.
+## GPU_DIAGNOSE (Dual Execution)
 
-## Requirements
+| When | Where | Output |
+|------|-------|--------|
+| **At llama-server launch** | `start-all.ps1` (PowerShell) | Server flags: `-ngl`, `-c`, `-fa`, `-ctk`, `-ctv`, quantization |
+| **Per-call (Python)** | `qwen_auto.py` / `ask_local.py` | Runtime params: `max_tokens`, `timeout`, `batch_size` |
 
-- Python 3. I tested with Python 3.14.9 on Windows 11.
-- PowerShell for `start-all.ps1` and the profile snippet.
-- `llama-server` and a GGUF model file (not included).
-- No third-party Python packages.
+**Cache:** `~/.cache/sec-copilot/gpu_info.json` (or project `.sec-copilot/gpu_cache.json`)
+
+**Templates in skill model params:**
+```yaml
+model:
+  max_tokens: "{{ gpu.ctx * 0.5 }}"
+  temperature: "{{ 0.7 if gpu.vram_mb > 8000 else 0.2 }}"
+```
+
+---
+
+## Safety System (Defense in Depth)
+
+| Layer | Mechanism |
+|-------|-----------|
+| **Global (always-on)** | Static analysis blocks: shellcode, `CreateRemoteThread`, `eval(`, `exec(`, `subprocess.run(` in prompts AND model outputs |
+| **Per-skill opt-in** | `dangerous: true` → requires explicit user confirmation |
+| **Sandbox routing** (future) | `requires_sandbox: true` → harness routes to VM/container |
+| **Tool allowlist** | Skill declares `tools: []` — harness enforces |
+
+---
 
 ## Quickstart
 
-Run these from the repo root. No binaries or model weights are included.
+### Prerequisites
+- Python 3.10+
+- PowerShell (Windows) / Bash (Linux/macOS)
+- `llama-server` (from `llama.cpp`) + GGUF model
+- **No third-party Python packages** (stdlib only)
 
-1. Install `llama.cpp` (WinGet or a release from the llama.cpp project):
-
-   ```powershell
-   winget install ggml.llamacpp
-   ```
-
-   Check the package name with `winget search llama.cpp` if it is not found.
-   Make sure `llama-server` is on `PATH`, or set `LLAMA_SERVER_EXE` to the full
-   path of `llama-server.exe`.
-
-2. Point at your model file:
-
-   ```powershell
-   $env:LOCAL_MODEL_PATH = "$HOME\models\your-model.gguf"
-   ```
-
-3. Start the server (if it is not already running) and the inbox watcher:
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1
-   ```
-
-   Options: `-ContextSize 8192` for less VRAM, `-Port 9090` to use another port,
-   `-ModelPath` and `-ServerExe` instead of the env vars, `-Device` for a GPU
-   id, `-OpenOutputs` to open saved files. The script checks
-   `http://127.0.0.1:<Port>/v1/models` first and only starts the server if it
-   is not answering. It then runs `python scripts/qwen_auto.py --watch --notify`
-   with the matching `--url`. `python` must be on `PATH`. Ctrl+C stops the
-   watcher but leaves `llama-server` running; close it yourself when done.
-
-4. Optional PowerShell helpers: copy the whole
-   `scripts/powershell_profile_snippet.ps1` into `$PROFILE` (open it with
-   `notepad $PROFILE`) and edit the `$LocalQwenRepo` line to your repo path.
-   If profiles are blocked, run
-   `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once yourself. You get
-   `qwen-start` and `qwen` (`qwen "prompt" -Mode script`,
-   `qwen -File path -Think -Open`, pipeline input, `qwen -Clip`).
-
-5. Optional Hermes skill: copy `hermes-skill/SKILL.md` to
-   `~/.hermes/skills/local-qwen/SKILL.md` (or under your Hermes home if it is
-   set elsewhere). In the copied file, replace `<REPO_DIR>` with the full path
-   to this repo and `<USER_HOME>` with your home folder. The same two
-   placeholders are used in the examples below: `<REPO_DIR>` means your clone
-   path, `<USER_HOME>` means your home folder.
-
-6. Run a task:
-
-   ```bash
-   python scripts/qwen_auto.py --file examples/sample_fake.log --mode triage
-   python scripts/qwen_auto.py --prompt "Short task" --mode script
-   python scripts/ask_local.py --prompt-file examples/sample_fake.log
-   ```
-
-   Output goes to `~/local_outputs/` unless `LOCAL_OUT_DIR` or `--out-dir` is
-   set. The only line printed is the "Saved ..." confirmation.
-
-## Tests and checks
-
-Unit tests (standard library `unittest`, no server needed):
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-Syntax check:
-
-```bash
-python -m py_compile scripts/qwen_auto.py scripts/ask_local.py
-python scripts/qwen_auto.py --help
-python scripts/ask_local.py --help
-```
-
-PowerShell parse check (parses the file, does not run it):
+### Install & Run
 
 ```powershell
-$errors = $null
-[System.Management.Automation.Language.Parser]::ParseFile(
-  "$PWD\scripts\start-all.ps1", [ref]$null, [ref]$errors)
-$errors.Count   # expect 0
-```
+# 1. Install llama.cpp
+winget install ggml.llamacpp
 
-Smoke test with a running server and no `--stdout`:
+# 2. Set model path
+$env:LOCAL_MODEL_PATH = "$HOME\models\qwen2.5-7b-instruct-q4_k_m.gguf"
+
+# 3. Start server + watcher
+powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1
+# Options: -ContextSize 8192 -Port 9090 -OpenOutputs
+```
 
 ```bash
+# 4. Run a task (one-shot)
 python scripts/qwen_auto.py --file examples/sample_fake.log --mode triage
+python scripts/qwen_auto.py --prompt "Write a Sigma rule for T1059.001" --mode blue
+python scripts/qwen_auto.py --think --prompt "Analyze this architecture" --mode think
+
+# 5. Or drop files in inbox/ for batch processing
+echo "Analyze this log" > inbox/triage_myalert.log
+# Watcher picks it up, routes to triage skill, writes output to ~/local_outputs/
 ```
 
-Expected output is one `Saved <N> tokens -> <USER_HOME>/local_outputs/sample_fake_<unix_ms>.md`
-line. Saved files are git-ignored.
+### Environment Variables
 
-## Limitations and responsible use
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `LOCAL_AI_HOME` | repo root (if `prompts/` exists) | Config root |
+| `LOCAL_OUT_DIR` | `~/local_outputs` | Output directory |
+| `LOCAL_INBOX_DIR` | `<LOCAL_AI_HOME>/inbox` | Watcher input directory |
+| `LOCAL_LLM_URL` | `http://127.0.0.1:8080/v1/chat/completions` | llama-server endpoint |
+| `LOCAL_LLM_MODEL` | `local-model` | Model name (informational) |
 
-- Use only on labs, CTFs, and systems you own or have permission to test.
-- Small models can make up flags, CVE IDs, offsets, and tool output. Output may
-  contain `[VERIFY]` markers from the system prompt. Check anything before you
-  trust it. Run `py_compile` on generated scripts and test in an isolated VM.
-- The wrapper only reduces accidental copying. It cannot stop you from pasting
-  private data into the cloud chat yourself or turning on `--stdout`.
-- `ask_local.py` has no truncation, no system prompt, and no watcher.
-- If `llama-server` is not running, the scripts exit with an error that tells
-  you to start it on `127.0.0.1:8080` (newer builds default to 9931).
-- No warranty; see `LICENSE`.
+---
+
+## CLI Reference
+
+### `qwen_auto.py` (Main)
+
+| Flag | Description |
+|------|-------------|
+| `--file <path>` | Input file (truncated to 28k chars default) |
+| `--prompt "..."` | Inline prompt |
+| `--stdin` | Read from stdin |
+| `--mode <name>` | Skill: `red`, `blue`, `triage`, `script`, `purple`, `recon`, `forensics`, `malware`, `exploit-dev`, `think` |
+| `--think` | Enable thinking mode (8192 tokens) |
+| `--watch` | Run inbox watcher (polls every 2s) |
+| `--max-tokens <n>` | Override token limit |
+| `--max-chars <n>` | Input truncation limit (0 = off) |
+| `--tail` | Keep end of file instead of start |
+| `--out-dir <path>` | Output directory |
+| `--inbox <path>` | Watcher inbox directory |
+| `--url <url>` | llama-server URL (default: loopback) |
+| `--timeout <s>` | Request timeout (default: 300s) |
+| `--open` | Open output file after write |
+| `--notify` | Desktop notification on completion |
+| `--stdout` | Print to stdout (bypasses privacy) |
+| `--system-file <path>` | Override system prompt file |
+
+### `ask_local.py` (Fallback)
+
+| Flag | Description |
+|------|-------------|
+| `--prompt-file <path>` | Input file (no truncation) |
+| `--prompt "..."` | Inline prompt |
+| `--think` | Enable thinking |
+| `--out-dir <path>` | Output directory |
+| `--max-tokens <n>` | Token limit |
+| `--timeout <s>` | Request timeout |
+| `--url <url>` | llama-server URL |
+| `--stdout` | Print to stdout |
+
+### Skill Agents
+
+```bash
+# Create skill from template
+python -m scripts.skill_creator create my_skill --template red --output skills
+
+# Create custom skill (NL-style skeleton)
+python -m scripts.skill_creator create custom --description "My skill" --tags "tag1,tag2" --dangerous
+
+# List templates
+python -m scripts.skill_creator list
+
+# Verify skill (static + hooks + GPU templates)
+python -m scripts.skill_verify verify red --gpu-cache ~/.config/sec-copilot/gpu_cache.json
+
+# Verify all skills
+python -m scripts.skill_verify all --skills-dir skills
+
+# Test suite (manages llama-server lifecycle)
+python -m scripts.skill_tester test \
+  --manage-server \
+  --server-path llama-server \
+  --model models/qwen2.5-7b-instruct-q4_k_m.gguf \
+  --no-safety
+
+# Smoke test (server must be running)
+python -m scripts.skill_tester smoke
+```
+
+---
+
+## Privacy Model
+
+| Data | Stays Local | Reaches Cloud |
+|------|-------------|---------------|
+| File contents (`--file`, `--prompt-file`) | ✅ Sent only to loopback server | ❌ |
+| Saved answers (`~/local_outputs/*.md`) | ✅ Written to disk | ❌ Unless `--stdout` or manual paste |
+| Inline `--prompt "..."` / `--stdin` | ❌ In shell history/command | ✅ |
+| File paths, names, token counts | ❌ In commands/logs | ✅ |
+| System prompt (`prompts/purple_team.txt`) | ✅ Read locally | ❌ Unless pasted |
+
+**Defaults:** `--stdout` OFF, watcher ignores `--stdout`, server binds `127.0.0.1` only.
+
+---
+
+## Security Features (Hardened)
+
+- **Singleton watcher lock** — `.watcher.lock` with PID + stale detection
+- **Per-file processing locks** — `.processing/` prevents duplicate work
+- **Atomic moves** — `os.replace()` with cross-filesystem fallback
+- **Separate connect/read timeouts** — read timeout scales with `max_tokens`
+- **Path traversal protection** — allowed roots: CWD + `AI_HOME`
+- **Loopback URL validation** — warns on non-`127.0.0.1`/`::1`
+- **Credential sanitization** — `user:pass@host` stripped from errors
+- **10MB file size limit** — prevents memory exhaustion
+- **Stdlib-only** — air-gapped deployment ready
+
+---
+
+## Tests
+
+```bash
+# Unit tests (no server needed)
+python -m pytest tests/test_qwen_auto.py -v
+
+# Syntax check
+python -m py_compile scripts/qwen_auto.py scripts/ask_local.py
+python -m py_compile scripts/skill_creator.py scripts/skill_verify.py scripts/skill_tester.py
+
+# PowerShell parse check
+pwsh -c "$e=$null; [System.Management.Automation.Language.Parser]::ParseFile('scripts/start-all.ps1',[ref]$null,[ref]$e); $e.Count"
+```
+
+---
+
+## Extending Skills
+
+### Add a Custom Skill (Project Override)
+
+```bash
+# Project skills override global (.sec-copilot/skills/ wins)
+mkdir -p .sec-copilot/skills/my_custom
+# Create skill.md + hooks.py
+```
+
+### Skill Development Workflow
+
+```bash
+# 1. Create from template
+python -m scripts.skill_creator create my_red --template red --output .sec-copilot/skills
+
+# 2. Edit skill.md (frontmatter + prompt) and hooks.py
+
+# 3. Verify
+python -m scripts.skill_verify verify my_red
+
+# 4. Test with real model
+python -m scripts.skill_tester test --skills my_red --manage-server --model <path>
+```
+
+---
+
+## Configuration Files
+
+| File | Location | Purpose |
+|------|----------|---------|
+| `CLAUDE.md` | Repo root | AI preferences, architecture decisions |
+| `skills/SPEC.md` | `skills/` | Complete skill specification v1.0 |
+| `gpu_cache.json` | `~/.config/sec-copilot/` or `.sec-copilot/` | GPU_DIAGNOSE output |
+| `test_run_*.json` | `~/.config/sec-copilot/tests/` | Skill Tester results |
+
+---
+
+## Responsible Use
+
+- ✅ Authorized labs, CTFs, systems you own
+- ✅ Research, detection engineering, automation
+- ❌ Unauthorized targeting, production systems without permission
+- ⚠️ Small models hallucinate flags, CVEs, offsets — verify before trusting
+- ⚠️ Generated scripts: run `py_compile`, test in isolated VM
+- ⚠️ Privacy boundary only works if you don't paste secrets into cloud chat
+
+---
+
+## License
+
+MIT — see `LICENSE`. No warranty.

@@ -9,7 +9,7 @@
 #
 # >>> local-qwen-automation >>>
 # EDIT THIS: full path to the folder where you cloned this repo.
-$LocalQwenRepo = "C:\path\to\your\local-purple-team-copilot"
+$LocalQwenRepo = "C:\path\to\your\sec-copilot"
 
 function qwen-start {
     $aiHome = if ($env:LOCAL_AI_HOME) { $env:LOCAL_AI_HOME } else { $LocalQwenRepo }

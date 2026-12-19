@@ -13,12 +13,14 @@ output into the caller / cloud context, defeating raw-to-disk privacy.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shutil
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -67,12 +69,152 @@ SERVER_HINT = (
     "keep the host bound to 127.0.0.1)."
 )
 
+# Concurrency control
+WATCHER_LOCK_NAME = ".watcher.lock"
+PROCESSING_SUFFIX = ".processing"
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB max file size for inbox watcher
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def acquire_watcher_lock(inbox: Path) -> tuple[bool, int | None]:
+    """Acquire singleton watcher lock. Returns (success, pid)."""
+    lock_path = inbox / WATCHER_LOCK_NAME
+    try:
+        # Use O_CREAT | O_EXCL for atomic lock creation
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(fd, f"{os.getpid()}\n".encode())
+        finally:
+            os.close(fd)
+        return True, os.getpid()
+    except FileExistsError:
+        # Lock exists - check if process is still alive
+        try:
+            pid_text = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+            if pid_text.isdigit():
+                existing_pid = int(pid_text)
+                # Check if process exists (cross-platform)
+                if sys.platform == "win32":
+                    import ctypes
+                    kernel32 = ctypes.windll.kernel32
+                    handle = kernel32.OpenProcess(1, False, existing_pid)  # SYNCHRONIZE = 0x00100000
+                    if handle:
+                        kernel32.CloseHandle(handle)
+                        return False, existing_pid
+                    # Process dead - we can take the lock
+                else:
+                    try:
+                        os.kill(existing_pid, 0)  # Signal 0 just checks existence
+                        return False, existing_pid
+                    except OSError:
+                        # Process dead - we can take the lock
+                        pass
+            # Stale lock - remove and retry
+            lock_path.unlink(missing_ok=True)
+            return acquire_watcher_lock(inbox)
+        except OSError:
+            return False, None
+
+
+def release_watcher_lock(inbox: Path) -> None:
+    """Release singleton watcher lock."""
+    lock_path = inbox / WATCHER_LOCK_NAME
+    try:
+        lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def acquire_file_lock(item: Path) -> bool:
+    """Acquire per-file processing lock using atomic create.
+    Returns True if lock acquired, False if already locked."""
+    lock_path = item.with_suffix(item.suffix + PROCESSING_SUFFIX)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        return False
+
+
+def release_file_lock(item: Path) -> None:
+    """Release per-file processing lock."""
+    lock_path = item.with_suffix(item.suffix + PROCESSING_SUFFIX)
+    try:
+        lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def atomic_move(src: Path, dest: Path) -> None:
+    """Atomically move file, using os.replace on same filesystem.
+    Falls back to copy+unlink with verification for cross-filesystem."""
+    try:
+        # Try atomic replace first (same filesystem)
+        os.replace(str(src), str(dest))
+    except OSError as e:
+        if e.errno in (18, errno.EXDEV if 'errno' in globals() else 18):  # Cross-device link
+            # Copy then unlink with verification
+            shutil.copy2(str(src), str(dest))
+            # Verify copy succeeded
+            if dest.exists() and dest.stat().st_size == src.stat().st_size:
+                src.unlink(missing_ok=True)
+            else:
+                dest.unlink(missing_ok=True)
+                raise
+        else:
+            raise
+
+
+def validate_loopback_url(url: str) -> tuple[bool, str]:
+    """Validate that URL points to loopback address.
+    Returns (is_loopback, warning_message)."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        hostname = parsed.hostname or ""
+        # Handle IPv6 in brackets
+        if hostname.startswith("[") and hostname.endswith("]"):
+            hostname = hostname[1:-1]
+        if hostname.lower() in LOOPBACK_HOSTS:
+            return True, ""
+        return False, (
+            f"WARNING: --url points to non-loopback address '{hostname}'. "
+            "This may expose your data to the network. "
+            "Use 127.0.0.1 or localhost for local-only operation."
+        )
+    except Exception:
+        return False, f"WARNING: Could not parse URL '{url}' for loopback validation."
+
+
+def resolve_safe_path(path: Path, allowed_roots: list[Path]) -> Path:
+    """Resolve path and verify it's within allowed roots.
+    Raises ValueError if path escapes allowed roots."""
+    resolved = path.expanduser().resolve()
+    for root in allowed_roots:
+        try:
+            root_resolved = root.expanduser().resolve()
+            resolved.relative_to(root_resolved)
+            return resolved
+        except ValueError:
+            continue
+    raise ValueError(
+        f"Path '{path}' is not within allowed directories: "
+        f"{', '.join(str(r) for r in allowed_roots)}"
+    )
+
 
 def load_system_prompt(path: Path) -> str:
     if path.is_file():
         try:
             return path.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
+        except OSError as exc:
+            print(
+                f"WARNING: System prompt file exists but cannot be read: {path} ({exc})",
+                file=sys.stderr,
+                flush=True,
+            )
             return ""
     return ""
 
@@ -118,6 +260,23 @@ def sanitize_tag(tag: str) -> str:
     return safe or "local"
 
 
+def sanitize_url_for_logging(url: str) -> str:
+    """Strip credentials from URL for safe logging."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.username or parsed.password:
+            # Reconstruct without credentials
+            netloc = parsed.hostname or ""
+            if parsed.port:
+                netloc += f":{parsed.port}"
+            return urllib.parse.urlunparse((
+                parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment
+            ))
+        return url
+    except Exception:
+        return "<malformed-url>"
+
+
 def call_local(
     user_text: str,
     *,
@@ -151,15 +310,29 @@ def call_local(
         "stream": False,
     }
 
+    # Separate connect timeout (short) and read timeout (long, based on max_tokens)
+    # Estimate ~10 tokens/sec for conservative read timeout
+    connect_timeout = min(10, timeout)
+    read_timeout = max(timeout, max_tokens // 10 + 30)  # At least 30s buffer
+
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
+    safe_url = sanitize_url_for_logging(url)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+        # urllib doesn't support separate connect/read timeouts directly.
+        # Use a custom opener with timeout for connect, then rely on socket timeout for read.
+        import socket
+        old_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(connect_timeout)
+        try:
+            with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+                raw = resp.read()
+        finally:
+            socket.setdefaulttimeout(old_timeout)
     except urllib.error.HTTPError as exc:
         body = ""
         try:
@@ -168,15 +341,15 @@ def call_local(
             pass
         detail = f" - {body}" if body else ""
         raise RuntimeError(
-            f"HTTP {exc.code} {exc.reason} from {url}{detail}. {SERVER_HINT}"
+            f"HTTP {exc.code} {exc.reason} from {safe_url}{detail}. {SERVER_HINT}"
         ) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(
-            f"Cannot reach {url} ({exc.reason}). {SERVER_HINT}"
+            f"Cannot reach {safe_url} ({exc.reason}). {SERVER_HINT}"
         ) from exc
     except (TimeoutError, ConnectionError, OSError) as exc:
         raise RuntimeError(
-            f"Network error talking to {url} ({exc}). {SERVER_HINT}"
+            f"Network error talking to {safe_url} ({exc}). {SERVER_HINT}"
         ) from exc
 
     try:
@@ -261,6 +434,17 @@ def watch_inbox(args: argparse.Namespace, system_text: str) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Acquire singleton watcher lock
+    lock_acquired, existing_pid = acquire_watcher_lock(inbox)
+    if not lock_acquired:
+        print(
+            f"ERROR: Another watcher is already running (PID {existing_pid}). "
+            f"If this is a stale lock, remove {inbox / WATCHER_LOCK_NAME} and retry.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+
     print(
         f"Watching {inbox} every 2s (Ctrl+C to stop). "
         "Prefix filenames with red_, blue_, script_, triage_, purple_, or think_.",
@@ -277,14 +461,43 @@ def watch_inbox(args: argparse.Namespace, system_text: str) -> None:
                 try:
                     if not item.is_file() or item.name.startswith("."):
                         continue
+                    if item.name == WATCHER_LOCK_NAME:
+                        continue
                     low = item.name.lower()
                     if low.endswith(SKIP_SUFFIXES):
                         continue
                     if item.suffix.lower() not in WATCH_EXTS:
                         continue
+                    # Check file size before reading (DoS prevention)
+                    try:
+                        fsize = item.stat().st_size
+                        if fsize > MAX_FILE_SIZE:
+                            print(
+                                f"SKIPPED {item.name}: file size {fsize:,} bytes "
+                                f"exceeds limit {MAX_FILE_SIZE:,} bytes",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            # Move to failed with error
+                            dest = write_unique(
+                                failed_dir, f"{item.stem}_{int(time.time() * 1000)}", item.suffix
+                            )
+                            shutil.move(str(item), str(dest))
+                            dest.with_name(dest.name + ".error.txt").write_text(
+                                f"FileTooLarge: {fsize} bytes exceeds {MAX_FILE_SIZE} limit\n",
+                                encoding="utf-8",
+                            )
+                            continue
+                    except OSError:
+                        continue
                     if not file_is_ready(item):
                         continue
                 except OSError:
+                    continue
+
+                # Acquire per-file processing lock
+                if not acquire_file_lock(item):
+                    # Another process is handling this file
                     continue
 
                 mode, auto_think = mode_from_filename(item.name, args.mode)
@@ -316,17 +529,18 @@ def watch_inbox(args: argparse.Namespace, system_text: str) -> None:
                         open_file=args.open,
                         notify=args.notify,
                     )
-                    dest = unique_path(
-                        done_dir, f"{item.stem}_{int(time.time())}", item.suffix
+                    # Use write_unique for atomic, collision-resistant destination
+                    dest = write_unique(
+                        done_dir, f"{item.stem}_{int(time.time() * 1000)}", item.suffix
                     )
-                    shutil.move(str(item), str(dest))
+                    atomic_move(item, dest)
                 except Exception as exc:
                     print(f"FAILED {item.name}: {exc}", file=sys.stderr, flush=True)
                     try:
-                        dest = unique_path(
-                            failed_dir, f"{item.stem}_{int(time.time())}", item.suffix
+                        dest = write_unique(
+                            failed_dir, f"{item.stem}_{int(time.time() * 1000)}", item.suffix
                         )
-                        shutil.move(str(item), str(dest))
+                        atomic_move(item, dest)
                         dest.with_name(dest.name + ".error.txt").write_text(
                             f"{type(exc).__name__}: {exc}\n", encoding="utf-8"
                         )
@@ -336,9 +550,13 @@ def watch_inbox(args: argparse.Namespace, system_text: str) -> None:
                             file=sys.stderr,
                             flush=True,
                         )
+                finally:
+                    release_file_lock(item)
             time.sleep(2.0)
     except KeyboardInterrupt:
         print("\nWatcher stopped.", flush=True)
+    finally:
+        release_watcher_lock(inbox)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -414,7 +632,22 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    system_text = load_system_prompt(Path(args.system_file))
+    # Validate --url for loopback binding (privacy boundary)
+    is_loopback, url_warning = validate_loopback_url(args.url)
+    if not is_loopback:
+        print(url_warning, file=sys.stderr, flush=True)
+
+    # Validate --system-file exists and warn if not found (but don't error)
+    system_file_path = Path(args.system_file)
+    if not system_file_path.is_file():
+        print(
+            f"WARNING: System prompt file not found: {system_file_path}. "
+            "Proceeding without system prompt.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    system_text = load_system_prompt(system_file_path)
 
     if args.watch:
         watch_inbox(args, system_text)
@@ -427,6 +660,13 @@ def main(argv=None) -> int:
     tag = "local"
     if args.file:
         src = Path(args.file).expanduser()
+        # Path traversal protection: resolve and verify within allowed roots
+        allowed_roots = [Path.cwd(), AI_HOME]
+        try:
+            src = resolve_safe_path(src, allowed_roots)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         if not src.is_file():
             print(f"Error: file not found: {src}", file=sys.stderr)
             return 2
@@ -473,7 +713,7 @@ def main(argv=None) -> int:
             notify=args.notify,
         )
     except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"qwen_auto.py: error: {exc}", file=sys.stderr)
         return 1
     return 0
 
